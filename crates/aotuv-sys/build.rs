@@ -126,6 +126,18 @@ fn lancer(root: &Path) {
         .define("HAVE_STDINT_H", None)
         .define("SHIM_LANCER", None);
     speed_copy(&b, "lancer");
+    // Lancer's stream depends on the compiler and libm (-O3 float, no strictness): its pinned
+    // hash in `tests/oracle.rs` holds on the toolchain it was measured with, named here.
+    let out = |c: &mut Command| {
+        c.output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default()
+    };
+    let cc = b.get_compiler();
+    let version = out(Command::new(cc.path()).arg("-dumpfullversion"));
+    let libc = out(Command::new("getconf").arg("GNU_LIBC_VERSION"));
+    println!("cargo::rustc-env=AOTUV_LANCER_TOOLCHAIN=gcc {version}, {libc}");
 }
 
 /// `libaotuvxiph.a`: xiph's libvorbis 1.3.7 with `configure`'s x86-64 Linux release flags (`-O3
@@ -164,6 +176,7 @@ fn xiph(root: &Path, xroot: &Path) {
 /// globals are the shim's `<prefix>_*` functions, and `cfg(aotuv_<prefix>)`. Benchmark-only:
 /// without GCC and binutils it is skipped with a warning, and the oracle still builds.
 fn speed_copy(b: &cc::Build, prefix: &str) {
+    warn_user_cflags(prefix);
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let cc = b.get_compiler();
     if !cc.is_like_gnu() {

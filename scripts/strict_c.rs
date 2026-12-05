@@ -1,4 +1,5 @@
-// Shared by the float C oracles' build scripts (`include!`d by crates/{aotuv,liblc3}-sys/build.rs).
+// Shared by the float C oracles' build scripts (`include!`d by
+// crates/{aotuv,liblc3,libsamplerate}-sys/build.rs).
 //
 // A strict-IEEE oracle is only an oracle if nothing overrides its float flags. The cc crate puts
 // the user's CFLAGS / CFLAGS_<target> / TARGET_CFLAGS (and a `CC="gcc <flags>"` wrapper's flags)
@@ -58,4 +59,27 @@ fn changes_floats(a: &str) -> bool {
         || a.starts_with("-ffp-contract=") && a != "-ffp-contract=off"
         || a.starts_with("-ffp-model=") && a != "-ffp-model=strict"
         || a.starts_with("-mfpmath=") && a != "-mfpmath=sse"
+}
+
+/// A speed copy (a bench bar named for its flags: Debian's, `-march=x86-64-v3`) gets the user's
+/// CFLAGS too, and with them is not the build it is named for (`CFLAGS=-mfma`: a contracted
+/// "Debian" bar): says so, naming them.
+#[allow(dead_code)] // the crates without speed copies
+fn warn_user_cflags(copy: &str) {
+    let target = std::env::var("TARGET").unwrap_or_default();
+    let keys = [
+        "CFLAGS".to_string(),
+        "TARGET_CFLAGS".to_string(),
+        format!("CFLAGS_{target}"),
+        format!("CFLAGS_{}", target.replace('-', "_")),
+    ];
+    for k in keys {
+        match std::env::var(&k) {
+            Ok(v) if !v.trim().is_empty() => println!(
+                "cargo:warning=the {copy} speed copy is built with {k}={v}: \
+                 its speed is not the named build's"
+            ),
+            _ => {}
+        }
+    }
 }
