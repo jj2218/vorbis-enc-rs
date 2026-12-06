@@ -10,7 +10,7 @@ use crate::block::Block;
 use crate::codebook::Codebook;
 use crate::floor1::{Floor1Look, floor1_encode, floor1_fit, floor1_interpolate_fit};
 use crate::mdct::Mdct;
-use crate::psy::{PsyLook, postnoise_detection};
+use crate::psy::{PsyLook, PsyScratch, postnoise_detection};
 use crate::res0::{ResidueLook, res1_encode, res2_encode};
 use crate::scales::todb;
 use crate::setup::CodecSetup;
@@ -37,6 +37,37 @@ pub(crate) struct Backend {
     pub lw_block_mode: i32,
     pub lw_no: i32,
     pub impadnum: i32,
+    /// per block size (`vb.w`), the block's buffers
+    bufs: [BlockBufs; 2],
+    psy_scratch: PsyScratch,
+    /// `res2_encode`'s interleaved channels
+    res_work: Vec<i32>,
+}
+
+/// One block size's per-block buffers (the C's `_vorbis_block_alloc` arena), allocated once:
+/// each is written in full before it is read in every block (the MDCT's work and output, the
+/// noise and tone masks, `epeak` by `noisemask`, `iwork` by `floor1_encode` per blob).
+#[derive(Clone, Debug)]
+struct BlockBufs {
+    mdct_w: Vec<f32>,
+    gmdct: Vec<Vec<f32>>,
+    epeak: Vec<Vec<f32>>,
+    iwork: Vec<Vec<i32>>,
+    noise: Vec<f32>,
+    tone: Vec<f32>,
+}
+
+impl BlockBufs {
+    fn new(n: usize, ch: usize) -> Self {
+        BlockBufs {
+            mdct_w: vec![0.0; n],
+            gmdct: vec![vec![0.0; n / 2]; ch],
+            epeak: vec![vec![0.0; n / 2]; ch],
+            iwork: vec![vec![0; n / 2]; ch],
+            noise: vec![0.0; n / 2],
+            tone: vec![0.0; n / 2],
+        }
+    }
 }
 
 impl Backend {
@@ -70,6 +101,9 @@ impl Backend {
             lw_block_mode: 0,
             lw_no: 0,
             impadnum: 0,
+            bufs: [BlockBufs::new(bs[0], ch), BlockBufs::new(bs[1], ch)],
+            psy_scratch: PsyScratch::default(),
+            res_work: Vec::new(),
         }
     }
 
@@ -92,9 +126,15 @@ impl Backend {
         let mut global_ampmax = vb.ampmax;
         let mut local_ampmax = vec![0f32; channels];
         let mut poste = vec![0f32; channels];
-        let mut gmdct = vec![vec![0f32; n / 2]; channels];
-        let mut epeak = vec![vec![0f32; n / 2]; channels];
-        let mut iwork = vec![vec![0i32; n / 2]; channels];
+        let BlockBufs {
+            mdct_w,
+            gmdct,
+            epeak,
+            iwork,
+            noise,
+            tone,
+        } = &mut self.bufs[vb.w];
+        debug_assert_eq!(gmdct[0].len(), n / 2);
         let mut floor_posts: Vec<[Option<Vec<i32>>; PACKETBLOBS]> = Vec::with_capacity(channels);
         let block_mode = blocktype | ((modenumber as i32) << 1);
         let pvi = &self.psy[psy_index].vi;
@@ -112,7 +152,7 @@ impl Backend {
             let pcm = &mut vb.pcm[i];
             poste[i] = postnoise_detection(pcm, n, block_mode, self.lw_block_mode);
             apply_window(pcm, &self.window, &bs, vb.lw, vb.w, vb.nw);
-            self.transform[vb.w].forward(pcm, &mut gmdct[i]);
+            self.transform[vb.w].forward(pcm, &mut gmdct[i], mdct_w);
             self.fft_look[vb.w].forward(pcm);
             // logfft overwrites pcm
             pcm[0] = ((scale_db + todb(pcm[0])) as f64 + 0.345) as f32;
@@ -135,8 +175,6 @@ impl Backend {
             }
         }
 
-        let mut noise = vec![0f32; n / 2];
-        let mut tone = vec![0f32; n / 2];
         for i in 0..channels {
             let submap = info.chmuxlist[i] as usize;
             let flr = &self.flr[info.floorsubmap[submap] as usize];
@@ -162,17 +200,24 @@ impl Backend {
                 lastmdct,
                 &mut epeak[i],
                 &mut npeak[i],
-                &mut noise,
+                noise,
                 poste[i],
                 block_mode,
+                &mut self.psy_scratch,
             );
-            psy_look.tonemask(logfft, &mut tone, global_ampmax, local_ampmax[i]);
+            psy_look.tonemask(
+                logfft,
+                tone,
+                global_ampmax,
+                local_ampmax[i],
+                &mut self.psy_scratch,
+            );
             // logmask overwrites logfft
             let logmask = logfft;
             let mut mix = |sel: usize, logmask: &mut [f32], mdct: &mut [f32], npeak: &mut [f32]| {
                 psy_look.offset_and_mix(
-                    &noise,
-                    &tone,
+                    noise,
+                    tone,
                     sel,
                     managed,
                     logmask,
@@ -247,10 +292,10 @@ impl Backend {
                 k,
                 &ci.psy_g_param,
                 info,
-                &gmdct,
-                &epeak,
+                gmdct,
+                epeak,
                 &mut npeak,
-                &mut iwork,
+                iwork,
                 &mut nonzero,
                 ci.psy_g_param.sliding_lowpass[vb.w][k],
                 channels,
@@ -269,7 +314,14 @@ impl Backend {
                 }
                 match ci.residues[resnum].0 {
                     1 => res1_encode(opb, look, &self.books, &mut bundle, &zerobundle),
-                    2 => res2_encode(opb, look, &self.books, &mut bundle, &zerobundle),
+                    2 => res2_encode(
+                        opb,
+                        look,
+                        &self.books,
+                        &mut bundle,
+                        &zerobundle,
+                        &mut self.res_work,
+                    ),
                     t => unreachable!("residue type {t} has no encoder"),
                 }
             }

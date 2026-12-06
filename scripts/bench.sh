@@ -46,8 +46,11 @@ ab=target/ab
 case "${RUSTFLAGS:-}" in *portable*)
     export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target/portable}"; ab=target/ab-portable ;; esac
 build() { cargo bench -p "$crate" --bench codec --no-run 2>&1 | sed -n 's/.*Executable .*(\(.*\)).*/\1/p' | tail -1; }
-kern() { taskset -c "${BENCH_CPU:-2}" cargo test -q --release -p "$crate" --lib kernel_timing \
-    -- --ignored --nocapture 2>&1 | grep -E " ns$|error|panicked"; }
+# kernel_timing compares with the C oracle: `--cfg oracle` (as `just test`), else 0 tests run;
+# "running 0 tests" fails the run rather than print nothing
+kern() { RUSTFLAGS="${RUSTFLAGS:-} --cfg oracle" taskset -c "${BENCH_CPU:-2}" cargo test -q \
+    --release -p "$crate" --lib kernel_timing -- --ignored --nocapture 2>&1 |
+    grep -E " ns$|error|panicked|running 0 tests" | sed 's/running 0 tests/error: no kernel_timing test ran/'; }
 if [ -n "${AB:-}" ]; then
     # best of 3 reps per run: the A/B takes the median of 3 interleaved runs (15: ~50 min)
     export BENCH_REPS=${BENCH_REPS:-3}

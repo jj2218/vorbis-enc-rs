@@ -281,6 +281,7 @@ pub(crate) fn res2_encode(
     books: &[Codebook],
     input: &mut [&mut [i32]],
     nonzero: &[bool],
+    work: &mut Vec<i32>,
 ) {
     if !nonzero.iter().any(|&nz| nz) {
         return;
@@ -288,7 +289,8 @@ pub(crate) fn res2_encode(
     let partword = class2(look, input);
     let ch = input.len();
     let n = input[0].len();
-    let mut work = vec![0i32; ch * n];
+    // every entry of `work[..ch·n]` written below before `forward01` reads it
+    let work = crate::psy::grow(work, ch * n);
     for (i, inp) in input.iter().enumerate() {
         for j in 0..n {
             work[j * ch + i] = inp[j];

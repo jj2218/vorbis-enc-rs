@@ -117,7 +117,7 @@ impl Envelope {
             vec[i] = data[i] * self.mdct_win[i];
         }
         let inp = vec;
-        self.mdct.forward(&inp, &mut vec);
+        self.mdct.forward(&inp, &mut vec, &mut [0f32; 128]);
 
         let mut decay;
         {

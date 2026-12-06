@@ -3,6 +3,12 @@
 One section per release, newest first. The release commit in the repository carries the
 section of each crate it releases.
 
+## 0.1.2 (2026-12-06)
+- Faster: the MDCT, FFT and noise fit in safe element-wise lanes (each lane aoTuV's operation
+  order) and per-block buffers reused: about 1.1× the 0.1.1 speed; mono / stereo now 1.12× /
+  1.08× aoTuV built strict (was 1.03× / 1.00×), 0.69× / 0.71× aoTuV-Lancer (was 0.63× / 0.66×).
+  Output unchanged, byte for byte.
+
 ## 0.1.1 (2026-11-21)
 Fixed
 - `cargo test` from the published crate: the tests against aoTuV (dev-only, not published)

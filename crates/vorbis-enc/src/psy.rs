@@ -30,6 +30,8 @@ pub(crate) struct PsyLook {
     pub ath: Vec<f32>,
     pub octave: Vec<i64>,
     pub bark: Vec<i64>,
+    /// where `bark_noise_hybridmp`'s mirrored and inside window loops end (`bark_ends`)
+    pub bark_ends: (usize, usize),
     pub firstoc: i64,
     pub shiftoc: i64,
     pub eighth_octave_lines: i32,
@@ -382,6 +384,7 @@ impl PsyLook {
             noiseoffset,
             ath,
             octave,
+            bark_ends: bark_ends(&bark, n),
             bark,
             firstoc,
             shiftoc,
@@ -445,10 +448,34 @@ fn seed_curve(
     }
 }
 
-/// `seed_chase`: the running maxima of `seeds` over `linesper` lines.
-fn seed_chase(seeds: &mut [f32], linesper: i32, n: usize) {
-    let mut posstack = vec![0i64; n];
-    let mut ampstack = vec![0f32; n];
+/// The psy model's per-block buffers, kept across blocks (the C's `alloca`s): each is fully
+/// written before it is read, so [`grow`] hands out the last block's contents unzeroed.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PsyScratch {
+    /// `bark_noise_hybridmp`'s five prefix sums
+    sums: Vec<f32>,
+    /// `_vp_noisemask`'s `work`
+    work: Vec<f32>,
+    /// `_vp_tonemask`'s `seed` (filled with `NEGINF` per call, as the C)
+    seed: Vec<f32>,
+    /// `seed_chase`'s stacks
+    pos: Vec<i64>,
+    amp: Vec<f32>,
+}
+
+/// `v[..n]`, `v` grown (zeroed) only past its longest use so far.
+pub(crate) fn grow<T: Clone + Default>(v: &mut Vec<T>, n: usize) -> &mut [T] {
+    if v.len() < n {
+        v.resize(n, T::default());
+    }
+    &mut v[..n]
+}
+
+/// `seed_chase`: the running maxima of `seeds` over `linesper` lines. The stacks are written
+/// at `stack` before any read below it.
+fn seed_chase(seeds: &mut [f32], linesper: i32, n: usize, pos: &mut Vec<i64>, amp: &mut Vec<f32>) {
+    let posstack = grow(pos, n);
+    let ampstack = grow(amp, n);
     let mut stack = 0usize;
     for i in 0..n {
         if stack < 2 {
@@ -495,10 +522,45 @@ fn seed_chase(seeds: &mut [f32], linesper: i32, n: usize) {
     }
 }
 
+/// Where `bark_noise_hybridmp`'s first two window loops end: the C's `break` conditions,
+/// which read the windows `b` only.
+fn bark_ends(b: &[i64], n: usize) -> (usize, usize) {
+    let ni = n as i64;
+    let win = |i: usize| (b[i] >> 16, b[i] & 0xffff);
+    let mut e2 = 0;
+    while e2 < n {
+        let (lo, hi) = win(e2);
+        if lo >= 0 || -lo >= ni || hi >= ni {
+            break;
+        }
+        e2 += 1;
+    }
+    let mut e3 = e2;
+    while e3 < n {
+        let (lo, hi) = win(e3);
+        if lo < 0 || lo >= ni || hi >= ni {
+            break;
+        }
+        e3 += 1;
+    }
+    (e2, e3)
+}
+
 /// `bark_noise_hybridmp`: a sliding weighted line fit of `f + offset` over each bin's bark
 /// window (`b`), then (with `fixed` > 0) the same over a fixed window, the lower kept.
-fn bark_noise_hybridmp(n: usize, b: &[i64], f: &[f32], noise: &mut [f32], offset: f32, fixed: i32) {
-    let mut sums = vec![0f32; 5 * n];
+/// The prefix sums `sums[..5n]` are written for every bin before the fits read them.
+#[allow(clippy::too_many_arguments)]
+fn bark_noise_hybridmp(
+    n: usize,
+    b: &[i64],
+    f: &[f32],
+    noise: &mut [f32],
+    offset: f32,
+    fixed: i32,
+    ends: (usize, usize),
+    sums: &mut Vec<f32>,
+) {
+    let sums = grow(sums, 5 * n);
     let (nn, r) = sums.split_at_mut(n);
     let (xa, r) = r.split_at_mut(n);
     let (xx, r) = r.split_at_mut(n);
@@ -506,7 +568,6 @@ fn bark_noise_hybridmp(n: usize, b: &[i64], f: &[f32], noise: &mut [f32], offset
     let f = &f[..n];
     let noise = &mut noise[..n];
     let (mut t_n, mut t_x, mut t_xx, mut t_y, mut t_xy) = (0f32, 0f32, 0f32, 0f32, 0f32);
-    let (mut a, mut bb, mut d) = (0f32, 0f32, 1f32);
     let mut y = f[0] + offset;
     if y < 1.0 {
         y = 1.0;
@@ -541,93 +602,178 @@ fn bark_noise_hybridmp(n: usize, b: &[i64], f: &[f32], noise: &mut [f32], offset
     }
     // the window (lo, hi]'s (A, B, D); `mirror`: it folds at bin 0, the sums to -lo added
     let fit = |lo: usize, hi: usize, mirror: bool| fit_window(nn, xa, xx, ya, xy, lo, hi, mirror);
-    let mut i = 0usize;
-    x = 0.0;
+    // Lanes: the C's loops end at its `break` conditions, which depend on the windows only, so
+    // those ends are found first; each loop's bins are then independent (x = i: `x += 1` from
+    // 0 is exact) and run HYB at a time, each lane the C's operations in its order.
     let ni = n as i64;
-    while i < n {
-        let lo = b[i] >> 16;
-        let hi = b[i] & 0xffff;
-        if lo >= 0 || -lo >= ni || hi >= ni {
-            break;
-        }
-        let (lo, hi) = ((-lo) as usize, hi as usize);
-        (a, bb, d) = fit(lo, hi, true);
-        let mut r = (a + x * bb) / d;
-        if r < 0.0 {
-            r = 0.0;
-        }
-        noise[i] = r - offset;
-        i += 1;
-        x += 1.0;
-    }
-    while i < n {
-        let lo = b[i] >> 16;
-        let hi = b[i] & 0xffff;
-        if lo < 0 || lo >= ni || hi >= ni {
-            break;
-        }
-        let (lo, hi) = (lo as usize, hi as usize);
-        (a, bb, d) = fit(lo, hi, false);
-        let mut r = (a + x * bb) / d;
-        if r < 0.0 {
-            r = 0.0;
-        }
-        noise[i] = r - offset;
-        i += 1;
-        x += 1.0;
-    }
-    while i < n {
-        let mut r = (a + x * bb) / d;
-        if r < 0.0 {
-            r = 0.0;
-        }
-        noise[i] = r - offset;
-        i += 1;
-        x += 1.0;
+    let win = |i: usize| (b[i] >> 16, b[i] & 0xffff);
+    let mirrored = |i: usize| {
+        let (lo, hi) = win(i);
+        ((-lo) as usize, hi as usize)
+    };
+    let inside = |i: usize| {
+        let (lo, hi) = win(i);
+        (lo as usize, hi as usize)
+    };
+    let (e2, e3) = ends;
+    let clamp = |_: f32, r: f32| if r < 0.0 { 0.0 } else { r } - offset;
+    let sums = [&*nn, &*xa, &*xx, &*ya, &*xy];
+    fit_run(sums, noise, 0, e2, true, mirrored, clamp);
+    fit_run(sums, noise, e2, e3, false, inside, clamp);
+    // the last fit's (A, B, D) carries on past the windows (initially 0, 0, 1)
+    let (mut a, mut bb, mut d) = if e3 > e2 {
+        let (lo, hi) = inside(e3 - 1);
+        fit(lo, hi, false)
+    } else if e2 > 0 {
+        let (lo, hi) = mirrored(e2 - 1);
+        fit(lo, hi, true)
+    } else {
+        (0.0, 0.0, 1.0)
+    };
+    for i in e3..n {
+        noise[i] = clamp(0.0, (a + i as i32 as f32 * bb) / d);
     }
     if fixed <= 0 {
         return;
     }
-    i = 0;
-    x = 0.0;
-    while i < n {
-        let hi = i as i64 + (fixed / 2) as i64;
-        let lo = hi - fixed as i64;
+    // the fixed window: hi = i + fixed/2, lo = hi - fixed
+    let half = (fixed / 2) as i64;
+    let fixed = fixed as i64;
+    let fwin = |i: usize| {
+        let hi = i as i64 + half;
+        (hi - fixed, hi)
+    };
+    let mut e5 = 0;
+    while e5 < n {
+        let (lo, hi) = fwin(e5);
         if hi >= ni || lo >= 0 {
             break;
         }
-        let (lo, hi) = ((-lo) as usize, hi as usize);
-        (a, bb, d) = fit(lo, hi, true);
-        let r = (a + x * bb) / d;
-        if r - offset < noise[i] {
-            noise[i] = r - offset;
-        }
-        i += 1;
-        x += 1.0;
+        e5 += 1;
     }
-    while i < n {
-        let hi = i as i64 + (fixed / 2) as i64;
-        let lo = hi - fixed as i64;
+    let mut e6 = e5;
+    while e6 < n {
+        let (lo, hi) = fwin(e6);
         if hi >= ni || lo < 0 {
             break;
         }
-        let (lo, hi) = (lo as usize, hi as usize);
-        (a, bb, d) = fit(lo, hi, false);
-        let r = (a + x * bb) / d;
-        if r - offset < noise[i] {
-            noise[i] = r - offset;
-        }
-        i += 1;
-        x += 1.0;
+        e6 += 1;
     }
-    while i < n {
-        let r = (a + x * bb) / d;
-        if r - offset < noise[i] {
-            noise[i] = r - offset;
+    let lower = |old: f32, r: f32| if r - offset < old { r - offset } else { old };
+    let fmirrored = |i: usize| {
+        let (lo, hi) = fwin(i);
+        ((-lo) as usize, hi as usize)
+    };
+    fit_run(sums, noise, 0, e5, true, fmirrored, lower);
+    if e6 > e5 {
+        // inside, the windows slide by one bin: (lo, hi) rows are contiguous slices
+        let len = e6 - e5;
+        let (lo0, hi0) = fwin(e5);
+        let (lo0, hi0) = (lo0 as usize, hi0 as usize);
+        fn s(v: &[f32], at: usize, len: usize) -> &[f32] {
+            &v[at..at + len]
         }
-        i += 1;
-        x += 1.0;
+        let (nh, xh, xxh, yh, xyh) = (
+            s(nn, hi0, len),
+            s(xa, hi0, len),
+            s(xx, hi0, len),
+            s(ya, hi0, len),
+            s(xy, hi0, len),
+        );
+        let (nl, xl, xxl, yl, xyl) = (
+            s(nn, lo0, len),
+            s(xa, lo0, len),
+            s(xx, lo0, len),
+            s(ya, lo0, len),
+            s(xy, lo0, len),
+        );
+        let out = &mut noise[e5..e6];
+        for t in 0..len {
+            let (a, b, d) = abd(
+                nh[t] - nl[t],
+                xh[t] - xl[t],
+                xxh[t] - xxl[t],
+                yh[t] - yl[t],
+                xyh[t] - xyl[t],
+            );
+            out[t] = lower(out[t], (a + (e5 + t) as i32 as f32 * b) / d);
+        }
     }
+    if e6 > e5 {
+        let (lo, hi) = fwin(e6 - 1);
+        (a, bb, d) = fit(lo as usize, hi as usize, false);
+    } else if e5 > 0 {
+        let (lo, hi) = fwin(e5 - 1);
+        (a, bb, d) = fit((-lo) as usize, hi as usize, true);
+    }
+    for i in e6..n {
+        noise[i] = lower(noise[i], (a + i as i32 as f32 * bb) / d);
+    }
+}
+
+/// Bins `start..end` of one fit loop, `HYB` lanes at a time: `noise[i] = op(noise[i], r)`,
+/// r = (A + i·B) / D of bin i's window (lo, hi) = `window(i)`. (`i as i32 as f32`: one conversion; `usize as f32` is an
+/// unsigned 64-bit sequence on x86-64)
+#[inline(always)]
+fn fit_run(
+    sums: [&[f32]; 5],
+    noise: &mut [f32],
+    start: usize,
+    end: usize,
+    mirror: bool,
+    window: impl Fn(usize) -> (usize, usize),
+    op: impl Fn(f32, f32) -> f32,
+) {
+    let [nn, xa, xx, ya, xy] = sums;
+    let fit = |i: usize| {
+        let (lo, hi) = window(i);
+        fit_window(nn, xa, xx, ya, xy, lo, hi, mirror)
+    };
+    const HYB: usize = 4;
+    let mut i = start;
+    while i + HYB <= end {
+        // per lane the ten loads (the C's), then every operation across the lanes
+        let (mut h, mut g) = ([[0f32; HYB]; 5], [[0f32; HYB]; 5]);
+        for l in 0..HYB {
+            let (lo, hi) = window(i + l);
+            for k in 0..5 {
+                h[k][l] = sums[k][hi];
+                g[k][l] = sums[k][lo];
+            }
+        }
+        let mut t = [[0f32; HYB]; 5];
+        for k in 0..5 {
+            // mirrored: n, xx and y fold (added), x and xy not (`fit_window`)
+            let add = mirror && matches!(k, 0 | 2 | 3);
+            for l in 0..HYB {
+                t[k][l] = if add {
+                    h[k][l] + g[k][l]
+                } else {
+                    h[k][l] - g[k][l]
+                };
+            }
+        }
+        let out: &mut [f32; HYB] = (&mut noise[i..i + HYB]).try_into().unwrap();
+        for l in 0..HYB {
+            let (a, b, d) = abd(t[0][l], t[1][l], t[2][l], t[3][l], t[4][l]);
+            out[l] = op(out[l], (a + (i + l) as i32 as f32 * b) / d);
+        }
+        i += HYB;
+    }
+    for i in i..end {
+        let (a, b, d) = fit(i);
+        noise[i] = op(noise[i], (a + i as i32 as f32 * b) / d);
+    }
+}
+
+/// (A, B, D) of a window's sums.
+#[inline(always)]
+fn abd(t_n: f32, t_x: f32, t_xx: f32, t_y: f32, t_xy: f32) -> (f32, f32, f32) {
+    (
+        t_y * t_xx - t_x * t_xy,
+        t_n * t_xy - t_x * t_y,
+        t_n * t_xx - t_x * t_x,
+    )
 }
 
 /// One window's (A, B, D) from the prefix sums (`bark_noise_hybridmp`'s per-bin fit).
@@ -745,10 +891,10 @@ impl PsyLook {
     }
 
     /// `max_seeds`.
-    fn max_seeds(&self, seed: &mut [f32], flr: &mut [f32]) {
+    fn max_seeds(&self, seed: &mut [f32], flr: &mut [f32], pos: &mut Vec<i64>, amp: &mut Vec<f32>) {
         let n = self.total_octave_lines as usize;
         let linesper = self.eighth_octave_lines;
-        seed_chase(seed, linesper, n);
+        seed_chase(seed, linesper, n, pos, amp);
         let mut linpos = 0usize;
         let mut pos = (self.octave[0] - self.firstoc - (linesper >> 1) as i64) as usize;
         while linpos + 1 < self.n {
@@ -909,19 +1055,23 @@ impl PsyLook {
         logmask: &mut [f32],
         poste: f32,
         block_mode: i32,
+        s: &mut PsyScratch,
     ) {
         let n = self.n;
         let partition = self.vi.partition();
-        let mut work = vec![0f32; n];
-        bark_noise_hybridmp(n, &self.bark, logmdct, logmask, 140.0, -1);
+        let sums = &mut s.sums;
+        let work = grow(&mut s.work, n);
+        let ends = self.bark_ends;
+        bark_noise_hybridmp(n, &self.bark, logmdct, logmask, 140.0, -1, ends, sums);
         for i in 0..n {
             work[i] = logmdct[i] - logmask[i];
         }
-        bark_noise_hybridmp(n, &self.bark, &work, logmask, 0.0, self.vi.noisewindowfixed);
+        let fixed = self.vi.noisewindowfixed;
+        bark_noise_hybridmp(n, &self.bark, work, logmask, 0.0, fixed, ends, sums);
         for i in 0..n {
             work[i] = logmdct[i] - work[i];
         }
-        self.ntfix(logmdct, &mut work, block_mode);
+        self.ntfix(logmdct, work, block_mode);
         let db_of =
             |m: f32| ((m as f64 + 0.5) as i32).clamp(0, NOISE_COMPAND_LEVELS as i32 - 1) as usize;
         let mut i = 0usize;
@@ -1010,9 +1160,12 @@ impl PsyLook {
         logmask: &mut [f32],
         global_specmax: f32,
         local_specmax: f32,
+        s: &mut PsyScratch,
     ) {
         let n = self.n;
-        let mut seed = vec![NEGINF; self.total_octave_lines as usize];
+        let PsyScratch { seed, pos, amp, .. } = s;
+        seed.clear();
+        seed.resize(self.total_octave_lines as usize, NEGINF);
         let mut att = local_specmax + self.vi.ath_adjatt;
         if att < self.vi.ath_maxatt {
             att = self.vi.ath_maxatt;
@@ -1020,8 +1173,8 @@ impl PsyLook {
         for i in 0..n {
             logmask[i] = self.ath[i] + att;
         }
-        self.seed_loop(logfft, logmask, &mut seed, global_specmax);
-        self.max_seeds(&mut seed, logmask);
+        self.seed_loop(logfft, logmask, seed, global_specmax);
+        self.max_seeds(seed, logmask, pos, amp);
     }
 
     /// `set_m3p`: aoTuV's short-block noise/tone tuning (M3), and the `tempmdct` history.
@@ -1975,7 +2128,7 @@ mod vs_c {
             })
             .collect();
         let mut mdct = vec![0f32; n];
-        m.forward(&x, &mut mdct);
+        m.forward(&x, &mut mdct, &mut vec![0f32; 2 * n]);
         let logmdct: Vec<f32> = mdct
             .iter()
             .map(|&v| (todb(v) as f64 + 0.345) as f32)
@@ -2009,6 +2162,7 @@ mod vs_c {
         let (_, a16) = aotuv_sys::thetest(48);
         let audio: Vec<f32> = a16.iter().map(|&s| s as f32 / 32768.0).collect();
         let mut calls = 0;
+        let mut scratch = PsyScratch::default();
         for rate in [8000i64, 16000, 22050, 32000, 44100, 48000, 96000] {
             for (ch, mode) in [
                 (1usize, Mode::Vbr(0.1)),
@@ -2076,11 +2230,20 @@ mod vs_c {
                             "loudnoise {rate} {mode:?} b{b} f{f}"
                         );
 
-                        let (mut ep, mut epc) = (vec![0f32; n], vec![0f32; n]);
-                        let (mut npk, mut npkc) = (vec![0f32; np], vec![0f32; np]);
-                        let (mut noise, mut noisec) = (vec![0f32; n], vec![0f32; n]);
+                        // NaN outputs and one scratch for every call: each is written in full
+                        let (mut ep, mut epc) = (vec![f32::NAN; n], vec![0f32; n]);
+                        let (mut npk, mut npkc) = (vec![f32::NAN; np], vec![0f32; np]);
+                        let (mut noise, mut noisec) = (vec![f32::NAN; n], vec![0f32; n]);
                         p.noisemask(
-                            ncl, &logmdct, &last, &mut ep, &mut npk, &mut noise, poste, block_mode,
+                            ncl,
+                            &logmdct,
+                            &last,
+                            &mut ep,
+                            &mut npk,
+                            &mut noise,
+                            poste,
+                            block_mode,
+                            &mut scratch,
                         );
                         c.noisemask(
                             nclc,
@@ -2097,8 +2260,8 @@ mod vs_c {
                         assert_eq!(bits(&ep), bits(&epc), "noisemask epeak {at_}");
                         assert_eq!(bits(&npk), bits(&npkc), "noisemask npeak {at_}");
 
-                        let (mut tone, mut tonec) = (vec![0f32; n], vec![0f32; n]);
-                        p.tonemask(&logfft, &mut tone, gmax, lmax);
+                        let (mut tone, mut tonec) = (vec![f32::NAN; n], vec![0f32; n]);
+                        p.tonemask(&logfft, &mut tone, gmax, lmax, &mut scratch);
                         c.tonemask(&logfft, &mut tonec, gmax, lmax);
                         assert_eq!(bits(&tone), bits(&tonec), "tonemask {at_}");
 
@@ -2207,9 +2370,12 @@ mod vs_c {
             println!("{name:<22} {:9.1} ns", best / frames.len() as f64 * 1e9);
         };
         let (mut ep, mut npk, mut noise) = (vec![0f32; n], vec![0f32; np], vec![0f32; n]);
+        let mut s = PsyScratch::default();
         time("noisemask rust", &mut || {
             for fr in &frames {
-                p.noisemask(1.0, &fr.1, &last, &mut ep, &mut npk, &mut noise, -1.0, 3);
+                p.noisemask(
+                    1.0, &fr.1, &last, &mut ep, &mut npk, &mut noise, -1.0, 3, &mut s,
+                );
                 black_box(&noise);
             }
         });
@@ -2222,7 +2388,7 @@ mod vs_c {
         let mut tone = vec![0f32; n];
         time("tonemask rust", &mut || {
             for fr in &frames {
-                p.tonemask(&fr.2, &mut tone, fr.3, fr.3);
+                p.tonemask(&fr.2, &mut tone, fr.3, fr.3, &mut s);
                 black_box(&tone);
             }
         });
@@ -2261,5 +2427,41 @@ mod vs_c {
                 black_box(&m);
             }
         });
+        // the transforms mapping0 runs per block: MDCT and FFT, long (2048) and short (256)
+        for nn in [2 * n, 256] {
+            let blocks: Vec<Vec<f32>> = (0..frames.len())
+                .map(|f| audio[4096 + f * 1777..][..nn].to_vec())
+                .collect();
+            let (rm, cm) = (crate::mdct::Mdct::new(nn), aotuv_sys::Mdct::new(nn));
+            let (mut out, mut w) = (vec![0f32; nn / 2], vec![0f32; nn]);
+            time(&format!("mdct {nn} rust"), &mut || {
+                for b in &blocks {
+                    rm.forward(b, &mut out, &mut w);
+                    black_box(&out);
+                }
+            });
+            time(&format!("mdct {nn} c"), &mut || {
+                for b in &blocks {
+                    cm.forward(b, &mut out);
+                    black_box(&out);
+                }
+            });
+            let (mut rf, mut cf) = (crate::smallft::Drft::new(nn), aotuv_sys::Drft::new(nn));
+            let mut x = vec![0f32; nn];
+            time(&format!("fft {nn} rust"), &mut || {
+                for b in &blocks {
+                    x.copy_from_slice(b);
+                    rf.forward(&mut x);
+                    black_box(&x);
+                }
+            });
+            time(&format!("fft {nn} c"), &mut || {
+                for b in &blocks {
+                    x.copy_from_slice(b);
+                    cf.forward(&mut x);
+                    black_box(&x);
+                }
+            });
+        }
     }
 }

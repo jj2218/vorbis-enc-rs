@@ -99,63 +99,83 @@ fn drfti1(n: usize, wa: &mut [f32], ifac: &mut [i32; 32]) {
 }
 
 /// `dradf2`: one radix-2 pass, `cc` → `ch`; `wa1` from offset `w`.
+///
+/// Lanes: the two input halves and each k's `2·ido` output block as exact slices, the twiddle
+/// loop a zip over (re, im) pairs (ascending and descending outputs), so it has no index
+/// checks and vectorises. Every element is the C's expression; only the address math moved
+/// (each element is written once and `cc` is read-only, so the C's loop order doesn't matter).
 fn dradf2(ido: usize, l1: usize, cc: &[f32], ch: &mut [f32], wa: &[f32], w: usize) {
     let t0 = l1 * ido;
-    let (mut t1, mut t2) = (0, t0);
-    let t3 = ido << 1;
-    for _ in 0..l1 {
-        ch[t1 << 1] = cc[t1] + cc[t2];
-        ch[(t1 << 1) + t3 - 1] = cc[t1] - cc[t2];
-        t1 += ido;
-        t2 += ido;
-    }
-    if ido < 2 {
-        return;
-    }
-    if ido != 2 {
-        t1 = 0;
-        t2 = t0;
-        for _ in 0..l1 {
-            let mut t3 = t2;
-            let mut t4 = (t1 << 1) + (ido << 1);
-            let mut t5 = t1;
-            let mut t6 = t1 + t1;
-            let mut i = 2;
-            while i < ido {
-                t3 += 2;
-                t4 -= 2;
-                t5 += 2;
-                t6 += 2;
-                let (wr, wi) = (wa[w + i - 2], wa[w + i - 1]);
-                let tr2 = wr * cc[t3 - 1] + wi * cc[t3];
-                let ti2 = wr * cc[t3] - wi * cc[t3 - 1];
-                ch[t6] = cc[t5] + ti2;
-                ch[t4] = ti2 - cc[t5];
-                ch[t6 - 1] = cc[t5 - 1] + tr2;
-                ch[t4 - 1] = cc[t5 - 1] - tr2;
-                i += 2;
-            }
-            t1 += ido;
-            t2 += ido;
+    let (c0, c1) = cc[..2 * t0].split_at(t0);
+    // twiddle pairs per k: the C's `i` = 2, 4, … < ido
+    let m = if ido > 2 { (ido - 1) / 2 } else { 0 };
+    let w1 = &wa[w..w + 2 * m];
+    for ((o, a0), a1) in ch[..2 * t0]
+        .chunks_exact_mut(2 * ido)
+        .zip(c0.chunks_exact(ido))
+        .zip(c1.chunks_exact(ido))
+    {
+        o[0] = a0[0] + a1[0];
+        o[2 * ido - 1] = a0[0] - a1[0];
+        if ido < 2 {
+            continue;
+        }
+        let (q0, q1) = o.split_at_mut(ido);
+        let (x0, x1) = (&a0[1..1 + 2 * m], &a1[1..1 + 2 * m]);
+        let (ra, rb) = (&mut q0[1..1 + 2 * m], &mut q1[ido - 1 - 2 * m..ido - 1]);
+        if ido >= ROW {
+            dradf2_row(x0, x1, w1, ra, rb);
+        } else {
+            dradf2_body(x0, x1, w1, ra, rb);
         }
         if ido % 2 == 1 {
-            return;
+            continue;
         }
-    }
-    // L105
-    t1 = ido;
-    let mut t3 = ido - 1;
-    t2 = t3 + t0;
-    for _ in 0..l1 {
-        ch[t1] = -cc[t2];
-        ch[t1 - 1] = cc[t3];
-        t1 += ido << 1;
-        t2 += ido;
-        t3 += ido;
+        // L105
+        q1[0] = -a1[ido - 1];
+        q0[ido - 1] = a0[ido - 1];
     }
 }
 
+/// Rows at least this long go out of line: as arguments the streams are distinct `noalias`
+/// slices, so the loop vectoriser needs no runtime overlap checks. `ido` 4 (one pair) stays
+/// inline (`BENCH=kern` fft 2048: 9.8 µs at 16, 12.0 at 4, 11.4 at 64).
+const ROW: usize = 16;
+
+#[inline(never)]
+fn dradf2_row(x0: &[f32], x1: &[f32], w1: &[f32], ra: &mut [f32], rb: &mut [f32]) {
+    dradf2_body(x0, x1, w1, ra, rb);
+}
+
+/// The twiddle loop: per pair, `ra` ascending (`ch[t6-1]`, `ch[t6]`), `rb` descending
+/// (`ch[t4-1]`, `ch[t4]`).
+#[inline(always)]
+fn dradf2_body(x0: &[f32], x1: &[f32], w1: &[f32], ra: &mut [f32], rb: &mut [f32]) {
+    for ((((x0, x1), w), a), b) in x0
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(x1.as_chunks::<2>().0.iter())
+        .zip(w1.as_chunks::<2>().0.iter())
+        .zip(ra.as_chunks_mut::<2>().0.iter_mut())
+        .zip(rb.rchunks_exact_mut(2))
+    {
+        let tr2 = w[0] * x1[0] + w[1] * x1[1];
+        let ti2 = w[0] * x1[1] - w[1] * x1[0];
+        a[1] = x0[1] + ti2;
+        b[1] = ti2 - x0[1];
+        a[0] = x0[0] + tr2;
+        b[0] = x0[0] - tr2;
+    }
+}
+
+#[allow(clippy::excessive_precision, clippy::approx_constant)] // the C's `static float hsqt2`
+const HSQT2: f32 = 0.707_106_781_186_547_52;
+
 /// `dradf4`: one radix-4 pass, `cc` → `ch`; `wa1`, `wa2`, `wa3` from offsets `w1`, `w2`, `w3`.
+///
+/// Lanes as in [`dradf2`]: the four input quarters and each k's `4·ido` output block as exact
+/// slices; `ido` 1 (the DC butterfly only) runs across k.
 #[allow(clippy::too_many_arguments)]
 fn dradf4(
     ido: usize,
@@ -167,93 +187,133 @@ fn dradf4(
     w2: usize,
     w3: usize,
 ) {
-    #[allow(clippy::excessive_precision, clippy::approx_constant)] // the C's `static float hsqt2`
-    const HSQT2: f32 = 0.707_106_781_186_547_52;
     let t0 = l1 * ido;
-    let mut t1 = t0;
-    let mut t4 = t1 << 1;
-    let mut t2 = t1 + (t1 << 1);
-    let mut t3 = 0;
-    for _ in 0..l1 {
-        let tr1 = cc[t1] + cc[t2];
-        let tr2 = cc[t3] + cc[t4];
-        let mut t5 = t3 << 2;
-        ch[t5] = tr1 + tr2;
-        ch[(ido << 2) + t5 - 1] = tr2 - tr1;
-        t5 += ido << 1;
-        ch[t5 - 1] = cc[t3] - cc[t4];
-        ch[t5] = cc[t2] - cc[t1];
-        t1 += ido;
-        t2 += ido;
-        t3 += ido;
-        t4 += ido;
-    }
-    if ido < 2 {
+    let (c0, rest) = cc[..4 * t0].split_at(t0);
+    let (c1, rest) = rest.split_at(t0);
+    let (c2, c3) = rest.split_at(t0);
+    let ch = &mut ch[..4 * t0];
+    if ido == 1 {
+        for ((((o, &a0), &a1), &a2), &a3) in ch
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(c0)
+            .zip(c1)
+            .zip(c2)
+            .zip(c3)
+        {
+            let tr1 = a1 + a3;
+            let tr2 = a0 + a2;
+            o[0] = tr1 + tr2;
+            o[3] = tr2 - tr1;
+            o[1] = a0 - a2;
+            o[2] = a3 - a1;
+        }
         return;
     }
-    if ido != 2 {
-        // Per k: the four input rows and the four output quarters as slices of length `ido`
-        // (the C's t2..t6 walks: q0/q2 ascend from 1, q1/q3 descend to 1), so no index checks.
-        let (wa1, wa2, wa3) = (&wa[w1..w1 + ido], &wa[w2..w2 + ido], &wa[w3..w3 + ido]);
-        for k in 0..l1 {
-            let t1 = k * ido;
-            let r0 = &cc[t1..t1 + ido];
-            let r1 = &cc[t1 + t0..t1 + t0 + ido];
-            let r2 = &cc[t1 + 2 * t0..t1 + 2 * t0 + ido];
-            let r3 = &cc[t1 + 3 * t0..t1 + 3 * t0 + ido];
-            let (q01, q23) = ch[4 * t1..4 * t1 + 4 * ido].split_at_mut(2 * ido);
-            let (q0, q1) = q01.split_at_mut(ido);
-            let (q2, q3) = q23.split_at_mut(ido);
-            let mut i = 2;
-            while i < ido {
-                let cr2 = wa1[i - 2] * r1[i - 1] + wa1[i - 1] * r1[i];
-                let ci2 = wa1[i - 2] * r1[i] - wa1[i - 1] * r1[i - 1];
-                let cr3 = wa2[i - 2] * r2[i - 1] + wa2[i - 1] * r2[i];
-                let ci3 = wa2[i - 2] * r2[i] - wa2[i - 1] * r2[i - 1];
-                let cr4 = wa3[i - 2] * r3[i - 1] + wa3[i - 1] * r3[i];
-                let ci4 = wa3[i - 2] * r3[i] - wa3[i - 1] * r3[i - 1];
-                let tr1 = cr2 + cr4;
-                let tr4 = cr4 - cr2;
-                let ti1 = ci2 + ci4;
-                let ti4 = ci2 - ci4;
-                let ti2 = r0[i] + ci3;
-                let ti3 = r0[i] - ci3;
-                let tr2 = r0[i - 1] + cr3;
-                let tr3 = r0[i - 1] - cr3;
-                let j = ido - i;
-                q0[i - 1] = tr1 + tr2;
-                q0[i] = ti1 + ti2;
-                q1[j - 1] = tr3 - ti4;
-                q1[j] = tr4 - ti3;
-                q2[i - 1] = ti4 + tr3;
-                q2[i] = tr4 + ti3;
-                q3[j - 1] = tr2 - tr1;
-                q3[j] = ti1 - ti2;
-                i += 2;
+    let m = if ido > 2 { (ido - 1) / 2 } else { 0 };
+    let w = [
+        &wa[w1..w1 + 2 * m],
+        &wa[w2..w2 + 2 * m],
+        &wa[w3..w3 + 2 * m],
+    ];
+    for ((((o, a0), a1), a2), a3) in ch
+        .chunks_exact_mut(4 * ido)
+        .zip(c0.chunks_exact(ido))
+        .zip(c1.chunks_exact(ido))
+        .zip(c2.chunks_exact(ido))
+        .zip(c3.chunks_exact(ido))
+    {
+        let tr1 = a1[0] + a3[0];
+        let tr2 = a0[0] + a2[0];
+        o[0] = tr1 + tr2;
+        o[4 * ido - 1] = tr2 - tr1;
+        o[2 * ido - 1] = a0[0] - a2[0];
+        o[2 * ido] = a3[0] - a1[0];
+        let (q01, q23) = o.split_at_mut(2 * ido);
+        let (q0, q1) = q01.split_at_mut(ido);
+        let (q2, q3) = q23.split_at_mut(ido);
+        if ido != 2 {
+            let x = [
+                &a0[1..1 + 2 * m],
+                &a1[1..1 + 2 * m],
+                &a2[1..1 + 2 * m],
+                &a3[1..1 + 2 * m],
+            ];
+            let r = [
+                &mut q0[1..1 + 2 * m],
+                &mut q1[ido - 1 - 2 * m..ido - 1],
+                &mut q2[1..1 + 2 * m],
+                &mut q3[ido - 1 - 2 * m..ido - 1],
+            ];
+            if ido >= ROW {
+                dradf4_row(x, w, r);
+            } else {
+                dradf4_body(x, w, r);
+            }
+            if ido & 1 == 1 {
+                continue;
             }
         }
-        if ido & 1 == 1 {
-            return;
-        }
+        // L105
+        let ti1 = -HSQT2 * (a1[ido - 1] + a3[ido - 1]);
+        let tr1 = HSQT2 * (a1[ido - 1] - a3[ido - 1]);
+        q0[ido - 1] = tr1 + a0[ido - 1];
+        q2[ido - 1] = a0[ido - 1] - tr1;
+        q1[0] = ti1 - a2[ido - 1];
+        q3[0] = ti1 + a2[ido - 1];
     }
-    // L105
-    t1 = t0 + ido - 1;
-    t2 = t1 + (t0 << 1);
-    let t3 = ido << 2;
-    let mut t4 = ido;
-    let t5 = ido << 1;
-    let mut t6 = ido;
-    for _ in 0..l1 {
-        let ti1 = -HSQT2 * (cc[t1] + cc[t2]);
-        let tr1 = HSQT2 * (cc[t1] - cc[t2]);
-        ch[t4 - 1] = tr1 + cc[t6 - 1];
-        ch[t4 + t5 - 1] = cc[t6 - 1] - tr1;
-        ch[t4] = ti1 - cc[t1 + t0];
-        ch[t4 + t5] = ti1 + cc[t1 + t0];
-        t1 += ido;
-        t2 += ido;
-        t4 += t3;
-        t6 += ido;
+}
+
+#[inline(never)]
+fn dradf4_row(x: [&[f32]; 4], w: [&[f32]; 3], r: [&mut [f32]; 4]) {
+    dradf4_body(x, w, r);
+}
+
+/// The twiddle loop: per pair, outputs 0 and 2 ascending, 1 and 3 descending (the C's
+/// `t2..t6` walks).
+#[inline(always)]
+fn dradf4_body(x: [&[f32]; 4], w: [&[f32]; 3], r: [&mut [f32]; 4]) {
+    let [a0, a1, a2, a3] = x;
+    let [w1, w2, w3] = w;
+    let [ra, rb, rc, rd] = r;
+    for ((((((((((x0, x1), x2), x3), w1), w2), w3), oa), ob), oc), od) in a0
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(a1.as_chunks::<2>().0.iter())
+        .zip(a2.as_chunks::<2>().0.iter())
+        .zip(a3.as_chunks::<2>().0.iter())
+        .zip(w1.as_chunks::<2>().0.iter())
+        .zip(w2.as_chunks::<2>().0.iter())
+        .zip(w3.as_chunks::<2>().0.iter())
+        .zip(ra.as_chunks_mut::<2>().0.iter_mut())
+        .zip(rb.rchunks_exact_mut(2))
+        .zip(rc.as_chunks_mut::<2>().0.iter_mut())
+        .zip(rd.rchunks_exact_mut(2))
+    {
+        let cr2 = w1[0] * x1[0] + w1[1] * x1[1];
+        let ci2 = w1[0] * x1[1] - w1[1] * x1[0];
+        let cr3 = w2[0] * x2[0] + w2[1] * x2[1];
+        let ci3 = w2[0] * x2[1] - w2[1] * x2[0];
+        let cr4 = w3[0] * x3[0] + w3[1] * x3[1];
+        let ci4 = w3[0] * x3[1] - w3[1] * x3[0];
+        let tr1 = cr2 + cr4;
+        let tr4 = cr4 - cr2;
+        let ti1 = ci2 + ci4;
+        let ti4 = ci2 - ci4;
+        let ti2 = x0[1] + ci3;
+        let ti3 = x0[1] - ci3;
+        let tr2 = x0[0] + cr3;
+        let tr3 = x0[0] - cr3;
+        oa[0] = tr1 + tr2;
+        oa[1] = ti1 + ti2;
+        ob[0] = tr3 - ti4;
+        ob[1] = tr4 - ti3;
+        oc[0] = ti4 + tr3;
+        oc[1] = tr4 + ti3;
+        od[0] = tr2 - tr1;
+        od[1] = ti1 - ti2;
     }
 }
 

@@ -32,13 +32,14 @@ its `configure` builds it (`-O3 -ffast-math`).
 
 | input | Rust ×realtime | Lancer ×realtime | vs Lancer | vs strict | vs xiph |
 |---|---:|---:|---:|---:|---:|
-| mono | 158× | 252× | 0.63× | 1.03× | 0.82× |
-| stereo | 69× | 105× | 0.66× | 1.00× | 0.75× |
+| mono | 169× | 245× | 0.69× | 1.12× | 0.89× |
+| stereo | 74× | 103× | 0.71× | 1.08× | 0.83× |
 
 Ratios are C time / Rust time (below 1: the C is faster). Lancer's SIMD (hand-written SSE in the
-psychoacoustics, MDCT and FFT) gives no single output across CPUs; the exact port runs at the
-strict build's speed. Measured 2026-11-21 on a quiet machine, the release code (×realtime vary with the machine's state; the ratios
-are interleaved runs).
+psychoacoustics, MDCT and FFT) gives no single output across CPUs; the exact port runs 1.1× the
+strict build, its MDCT, FFT and noise fit in safe element-wise lanes (each lane the C's operation
+order). Measured 2026-12-06 on a quiet machine, the 0.1.2 code (0.1.1: mono 158×, 0.63× Lancer;
+×realtime vary with the machine's state, the ratios are interleaved runs).
 
 ## Defects found in the C (aoTuV b6.03; each absent in the Rust port)
 Each: **the defect**: its effect. Found: how. Rust: how the port avoids it.
